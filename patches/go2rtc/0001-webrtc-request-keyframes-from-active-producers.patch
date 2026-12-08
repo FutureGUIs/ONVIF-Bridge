@@ -1,0 +1,240 @@
+From 39a52df36d403616851e84885b14846d1e8e06e0 Mon Sep 17 00:00:00 2001
+From: FutureGUIs <FutureGUIs@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:27:22 -0500
+Subject: [PATCH] feat(webrtc): request keyframes from active producers with
+ PLI
+
+Since "request a keyframe for a new consumer of a running source", a new
+consumer calls track.RequestKeyframe(), but WebRTC sources that go2rtc
+dials itself (ModeActiveProducer: Nest, Ring, Home Assistant) register no
+keyframe handler, so the request is dropped. Google Nest WebRTC sends a
+keyframe only about every 14 s, so every RTSP/HLS/MSE consumer that joins
+a running Nest stream waits up to 14 s for a picture (or decodes garbage:
+"non-existing PPS 0 referenced").
+
+Register an OnKeyframe handler on video receivers of active producers that
+sends RTCP PLI for the remote SSRC, at most once per 500 ms so many
+consumers joining together do not flood the source. Passive producers keep
+their periodic PLI.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015kcz9ofnh1Bjv1jLjsGBZj
+---
+ pkg/webrtc/active_keyframe_test.go | 142 +++++++++++++++++++++++++++++
+ pkg/webrtc/conn.go                 |   8 ++
+ pkg/webrtc/keyframe.go             |  27 ++++++
+ 3 files changed, 177 insertions(+)
+ create mode 100644 pkg/webrtc/active_keyframe_test.go
+
+diff --git a/pkg/webrtc/active_keyframe_test.go b/pkg/webrtc/active_keyframe_test.go
+new file mode 100644
+index 00000000..982de1ec
+--- /dev/null
++++ b/pkg/webrtc/active_keyframe_test.go
+@@ -0,0 +1,142 @@
++package webrtc
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/pion/rtcp"
++	"github.com/pion/webrtc/v4"
++	"github.com/pion/webrtc/v4/pkg/media"
++	"github.com/stretchr/testify/require"
++)
++
++type countingRTCPWriter struct {
++	mu   sync.Mutex
++	pkts []rtcp.Packet
++}
++
++func (w *countingRTCPWriter) WriteRTCP(pkts []rtcp.Packet) error {
++	w.mu.Lock()
++	w.pkts = append(w.pkts, pkts...)
++	w.mu.Unlock()
++	return nil
++}
++
++func (w *countingRTCPWriter) count() int {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return len(w.pkts)
++}
++
++// TestPLIRequesterRateLimit - many keyframe requests at once send one PLI for
++// the remote SSRC, the next request after pliMinInterval sends another one
++func TestPLIRequesterRateLimit(t *testing.T) {
++	w := &countingRTCPWriter{}
++	request := newPLIRequester(w, 1234)
++
++	for range 10 {
++		request()
++	}
++	require.Eventually(t, func() bool { return w.count() == 1 }, time.Second, 5*time.Millisecond)
++	time.Sleep(50 * time.Millisecond)
++	require.Equal(t, 1, w.count(), "burst of requests must send a single PLI")
++
++	pli, ok := w.pkts[0].(*rtcp.PictureLossIndication)
++	require.True(t, ok)
++	require.Equal(t, uint32(1234), pli.MediaSSRC)
++
++	time.Sleep(pliMinInterval)
++	request()
++	require.Eventually(t, func() bool { return w.count() == 2 }, time.Second, 5*time.Millisecond)
++}
++
++// TestActiveProducerKeyframeRequest - go2rtc dials a camera (like Nest) and
++// receives its video; a keyframe request from a consumer reaches the camera as PLI
++func TestActiveProducerKeyframeRequest(t *testing.T) {
++	api, err := NewAPI()
++	require.Nil(t, err)
++
++	pc, err := api.NewPeerConnection(webrtc.Configuration{})
++	require.Nil(t, err)
++
++	conn := NewConn(pc)
++	conn.Mode = core.ModeActiveProducer
++	defer conn.Close()
++
++	// the camera, a plain Pion peer that sends H264
++	cameraEngine := &webrtc.MediaEngine{}
++	require.Nil(t, cameraEngine.RegisterDefaultCodecs())
++	settings := webrtc.SettingEngine{}
++	settings.SetIncludeLoopbackCandidate(true)
++	camera, err := webrtc.NewAPI(webrtc.WithMediaEngine(cameraEngine), webrtc.WithSettingEngine(settings)).
++		NewPeerConnection(webrtc.Configuration{})
++	require.Nil(t, err)
++	defer camera.Close()
++
++	video, err := webrtc.NewTrackLocalStaticSample(
++		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
++			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
++		"video", "camera",
++	)
++	require.Nil(t, err)
++	sender, err := camera.AddTrack(video)
++	require.Nil(t, err)
++
++	pli := make(chan uint32, 10)
++	go func() {
++		for {
++			pkts, _, err := sender.ReadRTCP()
++			if err != nil {
++				return
++			}
++			for _, p := range pkts {
++				if v, ok := p.(*rtcp.PictureLossIndication); ok {
++					pli <- v.MediaSSRC
++				}
++			}
++		}
++	}()
++
++	offer, err := conn.CreateCompleteOffer([]*core.Media{
++		{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
++	})
++	require.Nil(t, err)
++	require.Nil(t, camera.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}))
++	answer, err := camera.CreateAnswer(nil)
++	require.Nil(t, err)
++	gathered := webrtc.GatheringCompletePromise(camera)
++	require.Nil(t, camera.SetLocalDescription(answer))
++	<-gathered
++	require.Nil(t, conn.SetAnswer(camera.LocalDescription().SDP))
++
++	// send frames until go2rtc has the receiver for the camera track (OnTrack)
++	var receiver *core.Receiver
++	frame := []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00}
++	require.Eventually(t, func() bool {
++		_ = video.WriteSample(media.Sample{Data: frame, Duration: 40 * time.Millisecond})
++		conn.receiverMu.Lock()
++		defer conn.receiverMu.Unlock()
++		if len(conn.Receivers) > 0 {
++			receiver = conn.Receivers[0]
++		}
++		return receiver != nil
++	}, 10*time.Second, 40*time.Millisecond)
++
++	// drain anything sent while connecting (Pion may send its own PLI on start)
++	time.Sleep(pliMinInterval)
++	for len(pli) > 0 {
++		<-pli
++	}
++
++	// a new consumer joins the running stream and asks for a keyframe
++	receiver.RequestKeyframe()
++
++	select {
++	case ssrc := <-pli:
++		require.NotZero(t, ssrc)
++	case <-time.After(5 * time.Second):
++		t.Fatal("camera was not asked for a keyframe")
++	}
++}
+diff --git a/pkg/webrtc/conn.go b/pkg/webrtc/conn.go
+index 1944c61c..595c3e34 100644
+--- a/pkg/webrtc/conn.go
++++ b/pkg/webrtc/conn.go
+@@ -102,6 +102,14 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+ 			}()
+ 		}
+ 
++		// Active producers (sources that go2rtc dials, e.g. Nest, Ring, Home Assistant)
++		// can send keyframes very rarely (Nest: about every 14 s). Ask the source for a
++		// keyframe with PLI when a consumer requests one, e.g. a new consumer joins a
++		// running stream, so it can start decoding right away.
++		if c.Mode == core.ModeActiveProducer && remote.Kind() == webrtc.RTPCodecTypeVideo {
++			track.OnKeyframe(newPLIRequester(pc, uint32(remote.SSRC())))
++		}
++
+ 		for {
+ 			b := make([]byte, ReceiveMTU)
+ 			n, _, err := remote.Read(b)
+diff --git a/pkg/webrtc/keyframe.go b/pkg/webrtc/keyframe.go
+index 75ff14ab..88b5a6a7 100644
+--- a/pkg/webrtc/keyframe.go
++++ b/pkg/webrtc/keyframe.go
+@@ -4,6 +4,8 @@ import (
+ 	"errors"
+ 	"io"
+ 	"net"
++	"sync/atomic"
++	"time"
+ 
+ 	"github.com/pion/rtcp"
+ 	"github.com/pion/webrtc/v4"
+@@ -49,3 +51,28 @@ func readRTCP(sender *webrtc.RTPSender) {
+ 		}
+ 	}
+ }
++
++// pliMinInterval limits how often a source is asked for a keyframe.
++const pliMinInterval = 500 * time.Millisecond
++
++// rtcpWriter is the part of the PeerConnection used to send RTCP.
++type rtcpWriter interface {
++	WriteRTCP(pkts []rtcp.Packet) error
++}
++
++// newPLIRequester returns a keyframe handler that sends PLI for the remote SSRC.
++// The handler does not block and sends at most one PLI per pliMinInterval, so
++// many consumers joining at once do not flood the source.
++func newPLIRequester(w rtcpWriter, ssrc uint32) func() {
++	var last atomic.Int64
++	return func() {
++		now := time.Now().UnixNano()
++		prev := last.Load()
++		if now-prev < int64(pliMinInterval) || !last.CompareAndSwap(prev, now) {
++			return
++		}
++		go func() {
++			_ = w.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}})
++		}()
++	}
++}
+-- 
+2.43.0
+
